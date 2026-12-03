@@ -6,7 +6,9 @@ deus:
 
 notion_of_feasibility: 'positive'
 ku_approximation: 'box'
-vol_scale: 0.05
+vol_scale: 0.3
+vol_floor: 0.005      # box padding floor, relative to the data magnitude
+nonnegative: true     # boxes held at zero from below
 design_expansion: 0.0   # decision-dim sampling-box expansion (fraction of range; 0 = off)
 
 # n_replacement / pmap_batch = number of pmap dispatches per iteration

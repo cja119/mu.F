@@ -1,6 +1,9 @@
 """Current-node Surrogate evaluators: box-only feasibility and constrained CTG."""
 from __future__ import annotations
 
+import logging
+
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import vmap
@@ -11,10 +14,14 @@ from mu_F.constraints.evaluators.base import (
     build_penalty_screener,
     precompute_sobol_pool,
 )
-from mu_F.constraints.utils import mask_surrogate
+from mu_F.constraints.utils import mask_surrogate, margin_gate, MARGIN_BOUNDS
 from mu_F.solvers.integer_nlp import (
     IntegerNLPSpec,
     IntegerProblem,
+    _augment_p,
+    _pick_best,
+    _screen_warmstarts,
+    solve_integer_nlp,
     solve_integer_nlp_batched,
     splice_design_integers,
 )
@@ -240,6 +247,7 @@ class CurrentCostEvaluator(BaseEvaluator):
 
     def __init__(self, cfg, graph, node):
         self.specs: dict          = {}
+        self.epi_specs: dict      = {}
         self.n_design_full: dict  = {}
         self.n_y: dict            = {}
         self.free_aux: dict       = {}
@@ -309,11 +317,47 @@ class CurrentCostEvaluator(BaseEvaluator):
             backend            = self.integer_backend,
             bb_max_nodes       = self.bb_max_nodes,
         )
+        # under the margin gate the rollout solve is warm-started from the most-feasible decision
+        if self.cfg.surrogate.get('margin_regressor', False):
+            self.epi_specs[key] = self._epigraph_spec(constraint, bounds, n_d_cont, n_params,
+                                                      n_constraints, integer_problem)
 
         self.n_design_full[key] = n_design
         self.n_y[key]           = n_y
         self.free_aux[key]      = free_aux
         self.n_aux[key]         = n_aux
+
+    def _epigraph_spec(self, constraint, bounds, n_d_cont, n_params, n_constraints, integer_problem):
+        """
+        max t s.t. every gate row admits the decision with slack t, on the same decision
+        layout as the CTG solve; its optimum is the most-feasible decision under the gate.
+        """
+        def objective(x, p):
+            return -x[-1]
+
+        def epi_constraint(x, p):
+            return jnp.asarray(constraint(x[:-1], p)).reshape(-1) + x[-1]
+
+        lb = jnp.append(jnp.asarray(bounds[0]).reshape(-1), MARGIN_BOUNDS[0])
+        ub = jnp.append(jnp.asarray(bounds[1]).reshape(-1), MARGIN_BOUNDS[1])
+        factory = build_factory(
+            objective, epi_constraint, [lb, ub],
+            n_decision=n_d_cont + 1,
+            n_params=n_params,
+            n_constraints=n_constraints,
+            feasibility_tol=self.feasibility_tol,
+            optimality_tol=self.optimality_tol,
+            max_iter=self.max_iter,
+        )
+        return IntegerNLPSpec(
+            integer_problem    = integer_problem,
+            continuous_factory = factory,
+            screener           = build_penalty_screener(objective, epi_constraint, self.screen_penalty),
+            sobol_pool         = precompute_sobol_pool([lb, ub], n_d_cont + 1, self.n_sobol_screen),
+            n_starts           = self.n_starts,
+            feasibility_tol    = self.feasibility_tol,
+            backend            = 'enumeration',
+        )
 
     def _feasibility_constraint(self, key, ndim, input_indices, aux_indices, int_indices):
         """Feasible-region constraint for the current-node CTG optimisation, as the
@@ -323,86 +367,9 @@ class CurrentCostEvaluator(BaseEvaluator):
         if direct_prob:
             return self._chance_constraint(key, ndim, input_indices, aux_indices, int_indices)
 
-        node = self.graph.nodes[key]
-        if (self.cfg.surrogate.get('margin_regressor', False)
-                and ('margin_surrogate' in node or 'margin_ensemble' in node)):
-            return self._margin_constraint(key, ndim, input_indices, aux_indices, int_indices)
+        if self.cfg.surrogate.get('margin_regressor', False):
+            return margin_gate(self.graph, key, ndim, input_indices, aux_indices, int_indices), 0, 1
         return self._classifier_constraint(key, ndim, input_indices, aux_indices, int_indices)
-
-    def _margin_constraint(self, key, ndim, input_indices, aux_indices, int_indices):
-        """
-        Signed-margin gate on the node's calibrated margin regressor, with the
-        single-head classifier retained as a far-field backstop.
-        """
-        node = self.graph.nodes[key]
-        if 'margin_ensemble' in node:
-            masked = mask_surrogate(node['margin_ensemble'], ndim=ndim, fix_ind=input_indices,
-                                    aux_ind=aux_indices, int_ind=int_indices, n_heads=0,
-                                    aggregator='vector')
-            residual, n_g = self._ensemble_residual(masked, node['margin_backoff_q'])
-        else:
-            masked = mask_surrogate(node['margin_surrogate'], ndim=ndim, fix_ind=input_indices,
-                                    aux_ind=aux_indices, int_ind=int_indices, n_heads=0,
-                                    aggregator='vector')
-            residual, n_g = self._point_residual(masked, node['margin_backoff'])
-
-        residual = self._apply_margin_classifiers(
-            key, residual, ndim, input_indices, aux_indices, int_indices)
-
-        n_heads, classifier = _resolve_classifier(self.cfg, self.graph, key)
-        if not (bool(self.cfg.surrogate.get('margin_backstop', True)) and n_heads == 0):
-            return residual, 0, n_g
-
-        backstop = mask_surrogate(classifier, ndim=ndim, fix_ind=input_indices,
-                                  aux_ind=aux_indices, int_ind=int_indices, n_heads=0)
-        offset = jnp.sum(jnp.asarray(node['constraint_backoff']).reshape(-1))
-
-        def constraint(x_red, p_aug):
-            return jnp.concatenate([residual(x_red, p_aug),
-                                    jnp.atleast_1d(backstop(x_red, p_aug) + offset)])
-        return constraint, 0, n_g + 1
-
-    @staticmethod
-    def _point_residual(masked, backoff):
-        """Single-model gate b_j - m_hat_j <= 0. Read by _margin_constraint."""
-        b = jnp.asarray(backoff).reshape(-1)
-
-        def residual(x_red, p_aug):
-            return b - jnp.asarray(masked(x_red, p_aug)).reshape(-1)        # (G,), <= 0 feasible
-        return residual, int(b.size)
-
-    @staticmethod
-    def _ensemble_residual(masked, backoff_q):
-        """Ensemble gate q_j*std_j - mean_j <= 0, so the backoff widens where the
-        members disagree. Read by _margin_constraint."""
-        q = jnp.asarray(backoff_q).reshape(-1)
-        n_g = int(q.size)
-
-        def residual(x_red, p_aug):
-            out = jnp.asarray(masked(x_red, p_aug)).reshape(-1)             # (2G,) = [mean | std]
-            return q * out[n_g:] - out[:n_g]                                # (G,), <= 0 feasible
-        return residual, n_g
-
-    def _apply_margin_classifiers(self, key, base_residual, ndim, input_indices,
-                                  aux_indices, int_indices):
-        """Override the classified columns with tau_j - P_feas_j, so they gate on a
-        smooth sigmoid threshold instead of the rough margin. Read by _margin_constraint."""
-        classifiers = self.graph.nodes[key].get('margin_classifiers', None)
-        if not classifiers:
-            return base_residual
-
-        taus = self.graph.nodes[key]['margin_thresholds']
-        masked = {int(j): (mask_surrogate(fn, ndim=ndim, fix_ind=input_indices,
-                                          aux_ind=aux_indices, int_ind=int_indices,
-                                          n_heads=0, aggregator='scalar'), float(taus[j]))
-                  for j, fn in classifiers.items()}
-
-        def residual(x_red, p_aug):
-            r = base_residual(x_red, p_aug)
-            for j, (masked_j, tau) in masked.items():
-                r = r.at[j].set(tau - jnp.reshape(jnp.asarray(masked_j(x_red, p_aug)), ()))
-            return r
-        return residual
 
     def _chance_constraint(self, key, ndim, input_indices, aux_indices, int_indices):
         """Chance constraint `P_feas(x) >= p_target` from the node's probability_map.
@@ -467,8 +434,12 @@ class CurrentCostEvaluator(BaseEvaluator):
                     jnp.zeros((n, 1), dtype=bool))
 
         ys = _assemble_ys(inputs, aux, self.n_y[key])                         # (N, n_y)
-
-        per_theta = solve_integer_nlp_batched(self.specs[key], ys)
+        if key in self.epi_specs:
+            per_theta, t_star = _warm_started_solve_batched(self.specs[key], self.epi_specs[key], ys)
+            logging.info(f"Rollout node {key}: epigraph worst backed-off margin t*={float(jnp.min(t_star)):.4g}, "
+                         f"CTG solve viable {int(jnp.sum(per_theta.success))}/{int(per_theta.success.size)}")
+        else:
+            per_theta = solve_integer_nlp_batched(self.specs[key], ys)
 
         x_design, aux_opt = self._split_solution(key, per_theta.x)
         full_design = vmap(
@@ -495,6 +466,35 @@ class CurrentCostEvaluator(BaseEvaluator):
     def _split_solution(self, key, x):
         """Read by evaluate: separate the design columns from the solved aux."""
         return self._split_aux(self.free_aux[key], self.n_aux[key], x)
+
+
+# ---------------------------------------------------------------------------
+# Epigraph warm start for the rollout
+# ---------------------------------------------------------------------------
+
+def _warm_started_solve(spec, epi_spec, y):
+    """
+    Solve the epigraph for the most-feasible decision, seed the CTG solve with it, and
+    keep the epigraph decision whenever the CTG solve ends infeasible.
+    """
+    epi = solve_integer_nlp(epi_spec, y)
+    x_epi = epi.x[:-1]                                                     # (n_d,)
+
+    x0 = _screen_warmstarts(spec, y)                                       # (n_asn, n_starts, n_d)
+    x0 = x0.at[:, -1, :].set(x_epi)
+    state = spec._solve_batched(x0, _augment_p(spec, y))
+
+    lb, ub = spec.continuous_factory.problem.lb, spec.continuous_factory.problem.ub
+    in_bounds = jnp.all((state.x >= lb) & (state.x <= ub), axis=-1)
+    viable = (jnp.asarray(state.feasibility) <= spec.feasibility_tol) & in_bounds
+    res = _pick_best(spec, state.f_val, viable, jnp.asarray(state.converged), state.x)
+
+    x = jnp.clip(jnp.where(res.success, res.x, x_epi), lb, ub)
+    return res._replace(x=x), epi.x[-1]
+
+
+_warm_started_solve_batched = jax.jit(jax.vmap(_warm_started_solve, in_axes=(None, None, 0)),
+                                      static_argnums=(0, 1))
 
 
 # ---------------------------------------------------------------------------

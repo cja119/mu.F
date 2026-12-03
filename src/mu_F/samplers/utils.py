@@ -375,7 +375,7 @@ def create_problem_description_deus(cfg: DictConfig, the_model: object, G:nx.DiG
                 "settings": {
                      "nlive": cfg.samplers.ns.n_live,  # This is overridden by points_schedule
                      "nproposals": cfg.samplers.ns.n_replacements,  # This is overriden by points_schedule
-                     "prng_seed": 1989,
+                     "prng_seed": int(cfg.samplers.get("prng_seed", 1989)),
                      "f0": cfg.samplers.ns.f0,
                      "alpha": cfg.samplers.ns.alpha,
                      "stop_criteria": [
@@ -505,7 +505,7 @@ def create_problem_description_deus_direct(cfg: DictConfig, G:nx.DiGraph):
                 "settings": {
                      "nlive": cfg.samplers.ns.final_sample_live,  # This is overridden by points_schedule
                      "nproposals": cfg.samplers.ns.n_replacements,  # This is overriden by points_schedule
-                     "prng_seed": 1989,
+                     "prng_seed": int(cfg.samplers.get("prng_seed", 1989)),
                      "f0": cfg.samplers.ns.f0,
                      "alpha": cfg.samplers.ns.alpha,
                      "stop_criteria": [

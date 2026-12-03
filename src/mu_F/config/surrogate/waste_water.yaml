@@ -5,19 +5,15 @@ regressor_selection: 'ANN'
 probability_map: false
 
 
+# Worst-margin regressor in place of the classifier: pinball quantile tau, fitted on asinh(m / margin_scale)
 margin_regressor: true
-
-# Keep the classifier alongside the margin gate; off gates purely on the margin.
-margin_backstop: true
-
-
-margin_ensemble:
-  enabled: false
-  n_members: 5
+margin_tau: 0.1
+margin_scale: 0.02
 
 
+# Conformal backoff on the margin regressor
 backoff:
-  enabled: true
+  enabled: false
   held_out_frac: 0.2
   epsilon: 0.05
   margin_band: 1.0
@@ -44,19 +40,20 @@ classifier_args:
     probability: [False]
   ann:
     hidden_size_options:
-      - [100, 100]
-      - [100, 50]
       - [200, 200]
-      - [50, 50]
-      - [25, 10]
-      - [10, 10]
     activation_functions:
       - ['tanh', tanh]
 
+    # trained to convergence: the rate halves after 50 epochs without a 1e-4 relative gain, stopping below terminal_lr
+    lr_schedule: plateau
+    plateau:
+      factor: 0.5
+      patience: 50
+      rtol: 1.0e-4
     decaying_lr_and_clip_param: True
     learning_rate: 0.01
     terminal_lr: 0.00001
-    num_epochs: 1000
+    num_epochs: 20000           # safety cap only
     min_delta: 0.000001
     patience: 50
     batch_size: 264
@@ -74,9 +71,9 @@ surrogate_forward:
   drop_uncertain_params: False
   ann:
     hidden_size_options:
+      - [100, 100]
+      - [100, 50]
       - [50, 50]
-      - [50, 25]
-      - [25, 10]
     activation_functions:
       - ['tanh', tanh]
 
@@ -93,9 +90,9 @@ surrogate_forward:
 surrogate_ctg:
   ann:
     hidden_size_options:
+      - [200, 100]
+      - [100, 100]
       - [50, 50]
-      - [50, 25]
-      - [25, 10]
     activation_functions:
       - ['tanh', tanh]
 

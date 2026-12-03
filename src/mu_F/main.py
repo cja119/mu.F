@@ -1,6 +1,8 @@
 """Entry point: build the case study graph and dispatch to the chosen solver method."""
 import os
+import faulthandler
 import multiprocessing
+import signal
 
 # Force spawn before any other imports run.
 if __name__ == "__main__":
@@ -14,6 +16,9 @@ import logging
 import hydra
 from omegaconf import DictConfig
 import networkx as nx
+
+# a stack dump on SIGUSR1, read by mu_F.heal's watchdog
+faulthandler.register(signal.SIGUSR1, all_threads=True)
 
 """
 TODO :
@@ -47,6 +52,10 @@ def _dispatch(cfg, G, max_devices):
         logging.info(f"Direct method {cfg.method} completed with outputs: {outs}")
         save_graph(G.copy(), f'{cfg.method}_complete')
         return G
+
+    if cfg.method == 'mpc':
+        from mu_F.mpc import ModelPredictiveControl
+        return ModelPredictiveControl(cfg, G, max_devices).run()
 
     if cfg.method == 'decomposition_constraint_tuner':
         decomposition_constraint_tuner(cfg, G, max_devices)

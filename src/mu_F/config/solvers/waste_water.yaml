@@ -5,12 +5,31 @@ decomposition:
   n_sobol_screen: 32
   feasibility_tol: 1.0e-2
   optimality_tol:  1.0e-2
-  max_iter: 5
+  max_iter: 20
+  discard_unconverged: true   # unconverged backward / CTG solves become failed points
+  rollout_backend: jax        # jax (septal SQP) | casadi (the trained networks rebuilt in CasADi, solved by IPOPT)
+  ipopt:                      # IPOPT options under the casadi rollout backend, identical to the MPC's
+    tol: 1.0e-6
+    max_iter: 3000
+    print_level: 0
+    hessian_approximation: limited-memory
 
   cost_to_go:
     n_sobol_screen: 128
     n_starts: 4
     max_iter: 20
+
+mpc:
+  n_grid: 10                  # pointwise path-constraint checks per stage
+  initial_u: 0.5              # first-solve control, rolled forward for the shooting states
+  integrator:                 # CVODES options
+    abstol: 1.0e-8
+    reltol: 1.0e-6
+  ipopt:                      # identical to the decomposition's casadi rollout backend
+    tol: 1.0e-6
+    max_iter: 3000
+    print_level: 0
+    hessian_approximation: limited-memory
 
 monolithic:
   feasibility_tol: 1.0e-4

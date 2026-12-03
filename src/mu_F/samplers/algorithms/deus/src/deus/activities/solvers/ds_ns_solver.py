@@ -638,6 +638,8 @@ class DesignSpaceSolverUsingNS(Subject):
                   % (self.worst_phi, self.n_live, self.n_proposals))
             print("\t *Fraction of live points in DS~nominal: %.4f"
                   % self.frac_live_in_nominal_ds)
+            print("\t *Failed evaluations so far: %d"
+                  % self._score_evaluator.n_failed)
             
             print('\t *Evidence estimate: %.5f ' %
               (np.exp(self.log_z)))

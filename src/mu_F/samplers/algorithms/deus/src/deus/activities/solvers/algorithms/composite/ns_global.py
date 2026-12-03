@@ -135,6 +135,8 @@ class NestedSamplingWithGlobalSearch(CompositeAlgorithm):
 
         self.dead_points = []
         for i, ppoint in enumerate(proposed_points):
+            if not np.isfinite(ppoint.f):  # failed evaluation: never kept
+                continue
             for j, lpoint in enumerate(self.live_points, start=0):
                 if ppoint.f <= lpoint.f:
                     if j == 0:  # proposed <= current worst
@@ -202,6 +204,8 @@ class NestedSamplingWithGlobalSearch(CompositeAlgorithm):
                 for i, spawned in enumerate(spawned_points):
                     if spawns_to_do == 0:
                         break
+                    if not np.isfinite(spawned.f):  # failed evaluation
+                        continue
                     for j, lpoint in enumerate(self.live_points, start=0):
                         if spawns_to_do == 0:
                             break

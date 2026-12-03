@@ -60,6 +60,11 @@ def _feasibility_training_data(cfg, graph, node, model):
             y_m = y_m.min(axis=1)
         x_m, y_m = np.asarray(x_m)[on:], y_m[on:]
         finite = np.isfinite(y_m).all(axis=-1)         # drop non-viable (failed-integration) rows
+        graph.nodes[node]['non_finite_rows'] = (int((~finite).sum()), int(finite.size))
+        if cfg.surrogate.get('margin_regressor', False):
+            graph.nodes[node]['margin_terms'] = int(y_m.shape[-1])
+            graph.nodes[node]['margin_scale'] = float(cfg.surrogate.margin_scale)
+            y_m = _worst_margin(cfg, y_m)
         graph.nodes[node]["margin_training"] = TrainingDataset(
             X=jnp.asarray(x_m[finite]), y=jnp.asarray(y_m[finite]))
 
@@ -70,6 +75,18 @@ def _feasibility_training_data(cfg, graph, node, model):
         graph.nodes[node]["ctg_func_training"] = TrainingDataset(X=jnp.asarray(Xc[finite]), y=jnp.asarray(yc[finite]))
 
     return feasible_indices
+
+
+def _worst_margin(cfg, y_m):
+    """
+    Worst of the node's constraint margins and its successors' recoverability margins, warped by
+    asinh(m / scale) so the regressor's loss concentrates on the boundary; margin_gate maps it back.
+    """
+    from mu_F.constraints.utils import MARGIN_BOUNDS
+    n_g = int(cfg.case_study.sizes.G_SIZE)
+    y_m = np.array(y_m, copy=True)
+    y_m[:, n_g:] = np.clip(y_m[:, n_g:], *MARGIN_BOUNDS)
+    return np.arcsinh(y_m.min(axis=-1, keepdims=True) / float(cfg.surrogate.margin_scale))
 
 
 def _forward_surrogate_training_data(cfg, graph, node, model, feasible_indices):

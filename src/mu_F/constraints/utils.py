@@ -161,6 +161,25 @@ def mask_surrogate(callable_: Callable, ndim,
     )
 
 
+# Range of a recoverability margin, in constraint units; it bounds the training targets and the backward solve's value
+MARGIN_BOUNDS = (-10.0, 10.0)
+
+
+def margin_gate(graph, key, ndim, fix_ind, aux_ind, int_ind=()):
+    """
+    Feasibility residual (<= 0 feasible) on a node's worst-margin regressor: the prediction is
+    backed off in the asinh space it was trained in, then mapped back to constraint units.
+    """
+    masked = mask_surrogate(graph.nodes[key]['margin_surrogate'], ndim=ndim, fix_ind=fix_ind,
+                            aux_ind=aux_ind, int_ind=int_ind, n_heads=0, aggregator='vector')
+    b = jnp.asarray(graph.nodes[key]['margin_backoff']).reshape(-1)
+    scale = float(graph.nodes[key]['margin_scale'])
+
+    def residual(x_red, p_aug):
+        return -scale * jnp.sinh(jnp.asarray(masked(x_red, p_aug)).reshape(-1) - b)    # (1,)
+    return residual
+
+
 # ---------------------------------------------------------------------------
 # Forward aux masking — match coupling inputs at the output, pin shared aux
 # ---------------------------------------------------------------------------

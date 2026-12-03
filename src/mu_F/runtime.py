@@ -7,7 +7,7 @@ import copy
 import logging
 import os
 
-from omegaconf import DictConfig, ListConfig, OmegaConf
+from omegaconf import open_dict, DictConfig, ListConfig, OmegaConf
 
 
 def set_log(level):
@@ -40,6 +40,7 @@ def set_jax(device, max_devices):
 
 _DECOMP_METHODS = {'decomposition', 'decomposition_constraint_tuner'}
 _MONO_METHODS   = {'direct', 'single_shooting', 'multiple_shooting'}
+_MPC_METHODS    = {'mpc'}
 
 
 def _select_solver_block(cfg: DictConfig) -> DictConfig:
@@ -47,15 +48,22 @@ def _select_solver_block(cfg: DictConfig) -> DictConfig:
     Promote the method-specific solver block to cfg.solvers so downstream
     consumers read cfg.solvers.* flat.
     """
+    mpc = cfg.solvers.get('mpc', None)
     if cfg.method in _DECOMP_METHODS:
         cfg.solvers = cfg.solvers.decomposition
     elif cfg.method in _MONO_METHODS:
         cfg.solvers = cfg.solvers.monolithic
+    elif cfg.method in _MPC_METHODS:
+        cfg.solvers = cfg.solvers.mpc
     else:
         raise ValueError(
             f"Unknown method {cfg.method!r}; expected one of "
-            f"{sorted(_DECOMP_METHODS | _MONO_METHODS)}"
+            f"{sorted(_DECOMP_METHODS | _MONO_METHODS | _MPC_METHODS)}"
         )
+    # the MPC's block stays readable under any method, for the MPC-based bounds initialisation
+    if mpc is not None:
+        with open_dict(cfg):
+            cfg.mpc_solver = mpc
     return cfg
 
 

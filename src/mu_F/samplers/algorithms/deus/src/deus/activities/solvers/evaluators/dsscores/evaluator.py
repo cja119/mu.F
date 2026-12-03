@@ -36,6 +36,7 @@ class DSScoreEvaluator(ExpensiveFunctionEvaluator):
         self.set_eval_options(eval_options)
 
         self.__g_dim = None
+        self.n_failed = 0
 
     def set_eval_method(self, eval_method):
         assert eval_method is not None, "Unspecified evaluation method"
@@ -124,6 +125,11 @@ class DSScoreEvaluator(ExpensiveFunctionEvaluator):
             self.__g_dim = np.shape(g_list[0])[1]
 
         for i, g_vec in enumerate(g_list):
+            if not np.all(np.isfinite(g_vec)):  # failed evaluation: never kept
+                score_values[i] = -np.inf
+                self.n_failed += 1
+                continue
+
             if self.score_type == "indicator":
                 score = 0.0
                 if np.all(g_vec[0, :] >= 0.0):

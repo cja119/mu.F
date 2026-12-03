@@ -24,6 +24,27 @@ from mu_F.integration.surrogates import (
 from mu_F.integration.model import SubproblemModel
 
 
+def _set_dotted(cfg, dotted, value):
+    """Set one dotted config key, creating it if needed."""
+    from omegaconf import open_dict
+    *path, key = dotted.split('.')
+    node = cfg
+    for p in path:
+        node = node[p]
+    with open_dict(node):
+        node[key] = value
+
+
+def _get_dotted(cfg, dotted):
+    """One dotted config key, None if absent."""
+    node = cfg
+    for p in dotted.split('.'):
+        node = node.get(p) if hasattr(node, 'get') else None
+        if node is None:
+            return None
+    return node
+
+
 class ApplyDecomposition:
     """Run loop for one decomposition pass over the graph.
 
@@ -37,8 +58,9 @@ class ApplyDecomposition:
     # ---- External Methods ----
 
     def __init__(self, cfg, graph, precedence_order, mode: str = "forward",
-                 iterate=0, max_devices=1, total_iterates=1):
+                 iterate=0, max_devices=1, total_iterates=1, policy=None):
         self.cfg = cfg
+        self.policy = policy                       # external rollout policy (node, state) -> decision, e.g. MPC
         self.graph = graph
         self.precedence_order = precedence_order
         self.mode = mode
@@ -68,25 +90,151 @@ class ApplyDecomposition:
     # Characterisation pass
     # -----------------------------------------------------------------------
     def _characterise(self, nodes):
-        """Build, solve, collect, train and persist each node in turn."""
+        """Build, solve, collect, train and persist each node in turn, healing each when cfg.healing is on."""
         cfg = self.cfg
+        nodes = self._resume(nodes)
+        healing = bool(cfg.get('healing', {}).get('enabled', False)) and self.mode == 'backward'
+        self.healed = dict(evidence=None, margin_losses=[])
         for node in nodes:
-            logging.info(f'------- Characterising node {node} according to precedence order -------')
-            model = SubproblemModel(node, cfg, self.graph, mode=self.mode, max_devices=self.max_devices)
-
-            feasible_set = self._solve_node(node, model)
-            if feasible_set is None:                       # no feasible region -> stop
-                self.graph.graph['terminate'] = True
-                return self.graph
-
-            self._collect_and_train(node, model, feasible_set)
+            if healing:
+                if not self._heal_node(node):
+                    return self.graph
+            else:
+                logging.info(f'------- Characterising node {node} according to precedence order -------')
+                if not self._characterise_node(node):
+                    return self.graph
 
             save_graph(self.graph.copy(), f"{self.mode}_iterate_{self.iterate}_node_{node}")
             self.graph = del_data(self.graph, node)
-            del model
             gc.collect()
             clear_caches()
         return self.graph
+
+    def _characterise_node(self, node):
+        """Solve the node with DEUS, collect its data and train its surrogates; False when its feasible set is empty."""
+        model = SubproblemModel(node, self.cfg, self.graph, mode=self.mode, max_devices=self.max_devices)
+        feasible_set = self._solve_node(node, model)
+        if feasible_set is None:                       # no feasible region -> stop
+            self.graph.graph['terminate'] = True
+            return False
+        self._collect_and_train(node, model, feasible_set)
+        del model
+        return True
+
+    def _resume(self, nodes):
+        """Graft the nodes cfg.resume_graph has already characterised; return the nodes left to do."""
+        path = self.cfg.get('resume_graph', None)
+        if self.mode != 'backward' or path in (None, 'None'):
+            return nodes
+        import cloudpickle as pickle
+        saved = pickle.load(open(path, 'rb'))
+        done = [n for n in saved.nodes if saved.nodes[n].get('margin_surrogate') is not None]
+        for n in done:
+            self.graph.nodes[n].update({k: v for k, v in saved.nodes[n].items() if v is not None})
+        for e in saved.edges:
+            self.graph.edges[e].update({k: v for k, v in saved.edges[e].items() if v is not None})
+        self.graph.graph.update({k: v for k, v in saved.graph.items() if v is not None})
+        logging.info(f'Resumed from {path}: grafted nodes {sorted(done)}')
+        return [n for n in nodes if n not in done]
+
+    # -----------------------------------------------------------------------
+    # Healing
+    # -----------------------------------------------------------------------
+    def _heal_node(self, node):
+        """
+        Characterise the node, check it, retrain failed fits and re-solve on the remaining misses,
+        keeping whichever attempt misses least; False when the feasible set is empty.
+        """
+        from mu_F.integration import health
+        cfg, h = self.cfg, self.cfg.healing
+        defaults, kept = {}, None
+        for attempt in range(int(h.max_resolves) + 1):
+            suffix = f' (re-solve {attempt})' if attempt else ''
+            logging.info(f'------- Characterising node {node} according to precedence order{suffix} -------')
+            if not self._characterise_node(node):
+                return False
+            rows = self._heal_fits(node, self._check(node, f'backward node {node}{suffix}'))
+
+            if kept is not None and health.misses(rows) >= health.misses(kept[1]):
+                logging.info(f'HEAL node {node}: the re-solve did not reduce the misses, keeping the earlier solve')
+                self._restore(node, kept[0])
+                rows = kept[1]
+                break
+            tweaks = health.resolve_tweaks(cfg, rows)
+            boxed = any(r['miss'] and r['check'] == 'box' for r in rows)
+            if attempt == int(h.max_resolves) or not (tweaks or boxed):
+                break
+
+            kept = self._snapshot(node), rows
+            logging.info(f'HEAL node {node}: re-solving with {tweaks}' + (' and a widened box' if boxed else ''))
+            if boxed:
+                health.widen_box(cfg, self.graph, node)
+            for key, value in tweaks.items():
+                defaults.setdefault(key, _get_dotted(cfg, key))
+                _set_dotted(cfg, key, value)
+            self._forget_evaluators(node)
+
+        unresolved = [f"{r['check']} {r['item']}" for r in rows if r['miss']]
+        if unresolved:
+            logging.warning(f'HEAL node {node}: unresolved {unresolved}')
+        for key, value in defaults.items():
+            _set_dotted(cfg, key, value)
+        self._forget_evaluators(node)
+
+        self.healed['evidence'] = health.node_evidence(self.graph, node)
+        if not any(r['miss'] and r['check'] == 'fit' for r in rows):
+            self.healed['margin_losses'].append(health.margin_loss(cfg, self.graph, node))
+        return True
+
+    def _check(self, node, title):
+        """Run and report the node's health checks."""
+        from mu_F.integration import health
+        rows = health.node_checks(self.cfg, self.graph, node, self.healed['evidence'], self.healed['margin_losses'])
+        health.report(rows, title)
+        return rows
+
+    def _heal_fits(self, node, rows):
+        """Retrain each failed fit from a new initialisation, keeping a retrain only if it reduces the misses."""
+        from mu_F.integration import health
+        anns = dict(margin=self.cfg.surrogate.classifier_args.ann, ctg=self.cfg.surrogate.surrogate_ctg.ann)
+        build = dict(margin=margin_surrogate_construction, ctg=ctg_surrogate_construction)
+        for k in range(int(self.cfg.healing.max_retrains)):
+            targets = health.retrain_targets(rows)
+            if not targets:
+                break
+            kept = self._snapshot(node), rows
+            for name in targets:
+                logging.info(f'HEAL node {node}: retraining {name} from init seed {k + 1}')
+                _set_dotted(anns[name], 'init_seed', k + 1)
+                build[name](self.cfg, self.graph, node, self.iterate)
+                _set_dotted(anns[name], 'init_seed', 0)
+            rows = self._check(node, f'backward node {node} after retrain {k + 1}')
+            if health.misses(rows) >= health.misses(kept[1]):
+                logging.info(f'HEAL node {node}: retrain {k + 1} did not reduce the misses, keeping the earlier fits')
+                self._restore(node, kept[0])
+                return kept[1]
+        return rows
+
+    def _snapshot(self, node):
+        """Copy of the node's attributes and its input boxes."""
+        boxes = {e: self.graph.edges[e]['input_data_bounds'] for e in self.graph.in_edges(node)}
+        return dict(self.graph.nodes[node]), boxes
+
+    def _restore(self, node, snapshot):
+        """Put the node's attributes and input boxes back to a snapshot."""
+        attrs, boxes = snapshot
+        self.graph.nodes[node].clear()
+        self.graph.nodes[node].update(attrs)
+        for e, box in boxes.items():
+            self.graph.edges[e]['input_data_bounds'] = box
+
+    def _forget_evaluators(self, node):
+        """Drop the node's cached SQP evaluators so a re-solve rebuilds them with the current settings."""
+        from mu_F.constraints.evaluators.backward import _BACKWARD_EVALUATOR_CACHE
+        from mu_F.constraints.evaluators.cost_to_go import _CTG_EVALUATOR_CACHE
+        for cache in (_BACKWARD_EVALUATOR_CACHE, _CTG_EVALUATOR_CACHE):
+            for key in [k for k in cache if k[0] == id(self.graph) and k[1] == node]:
+                del cache[key]
 
     def _solve_node(self, node, model):
         """Run DEUS for the node; return its feasible set, or None if empty."""
@@ -95,8 +243,7 @@ class ApplyDecomposition:
         solver = ConstructDeusProblem(DEUS, problem_sheet, model)
         with contextlib.redirect_stdout(_StdoutToLog(logging.getLogger())):
             solver.solve()
-        if cfg.method == 'decomposition_constraint_tuner':
-            graph.nodes[node]['log_evidence'] = solver.get_log_evidence()
+        graph.nodes[node]['log_evidence'] = solver.get_log_evidence()
 
         feasible, _ = solver.get_solution()
         feasible_set = feasible[0]
@@ -135,13 +282,13 @@ class ApplyDecomposition:
 
         # feasibility Surrogate: classifier (deterministic) or probability_map (direct).
         if cfg.surrogate.classifier and not tuner_pass and not direct_prob:
-            if cfg.samplers.ns.get('rejector', '') == 'sumb-xmeans':
+            # the worst-margin regressor replaces the classifier as the feasibility gate
+            if cfg.surrogate.get('margin_regressor', False):
+                margin_surrogate_construction(cfg, graph, node, iterate)
+            elif cfg.samplers.ns.get('rejector', '') == 'sumb-xmeans':
                 cluster_classifier_construction(cfg, graph, node, iterate)
             else:
                 classifier_construction(cfg, graph, node, iterate)
-            # signed-margin regressor: near-boundary feasibility with a per-constraint backoff
-            if cfg.surrogate.get('margin_regressor', False):
-                margin_surrogate_construction(cfg, graph, node, iterate)
         if cfg.surrogate.probability_map and not tuner_pass and direct_prob:
             probability_map_construction(cfg, graph, node, iterate)
 
@@ -156,6 +303,7 @@ class ApplyDecomposition:
         cost = jnp.zeros(n)
         feasible = jnp.ones(n, dtype=bool)
         node_input = self._rollout_seed(nodes[0], n)
+        policy = self._rollout_policy()
 
         # Only a solved global_var is carried from the root; a parametrisation is
         # re-resolved at every node, so aux_evaluation can vary along the horizon.
@@ -175,8 +323,9 @@ class ApplyDecomposition:
             state_in = ('root' if node_input is None
                         else np.round(np.asarray(node_input[0]).reshape(-1), 2).tolist())
             aux_in = carried_aux if (carries_aux and self.graph.in_degree(node) > 0) else None
+            fixed = None if policy is None else policy(node, node_input[0])
             outputs, n_cost, decision, node_feasible, p_cons, aux_used = model.rollout(
-                node_input, aux=aux_in, key=fold_in(key, int(node)), n_samples=n)
+                node_input, aux=aux_in, key=fold_in(key, int(node)), n_samples=n, fixed_decision=fixed)
             aux_trace.append(np.asarray(aux_used[0]).reshape(-1) if aux_used.size else np.zeros(0))
             if carries_aux and self.graph.in_degree(node) == 0:
                 carried_aux = aux_used
@@ -197,7 +346,19 @@ class ApplyDecomposition:
 
         self._save_rollout_trajectories(steps, aux_trace)
         self._rollout_summary(cost, feasible, n)
+        if policy is not None:
+            policy.report()
         return self.graph
+
+    def _rollout_policy(self):
+        """The external policy (e.g. MPC), else the decomposition's networks rebuilt in CasADi when the
+        rollout backend asks for it, else None for the JAX surrogate solve."""
+        if self.policy is not None:
+            return self.policy
+        if str(self.cfg.solvers.get('rollout_backend', 'jax')) == 'casadi':
+            from mu_F.mpc import decomposition_policy
+            return decomposition_policy(self.cfg, self.graph)
+        return None
 
     def _rollout_seed(self, first_node, n):
         """Seed the chain with the true initial state so the root node decides from

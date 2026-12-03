@@ -604,15 +604,86 @@ def cstr_simulator(cfg: DictConfig):
 # Waste water (Bernard et al. 2001 AM2 anaerobic digestion)
 # ---------------------------------------------------------------------------
 
+# AM2 influent, indexed by day (node)
+WW_COD_IN = jnp.array([  # g/l
+    9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5,        # 1-10
+    9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5,        # 11-20
+    9.3, 9.3, 14.7, 14.7, 14.7, 14.7, 9.3, 9.3, 9.3, 9.3,    # 21-30
+    4.8, 4.8, 4.8, 4.8, 4.8, 4.8, 4.8, 4.8, 15.0, 15.0,      # 31-40
+    15.0, 10.8, 10.8, 10.8, 10.8, 10.8, 10.8, 10.8, 10.7, 10.7,  # 41-50
+    10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7,  # 51-60
+    10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7,  # 61-70
+    9.3, 9.3                                                  # 71-72
+])
+
+WW_VFA_IN = jnp.array([  # mmol/l
+    93, 93, 93, 93, 93, 93, 93, 93, 93, 93,            # 1-10
+    93, 93, 93, 93, 90, 90, 90, 90, 90, 90,            # 11-20
+    90, 90, 114, 114, 114, 114, 73, 73, 73, 73,        # 21-30
+    38, 38, 38, 38, 38, 38, 38, 38, 113, 113,          # 31-40
+    113, 73, 73, 73, 73, 73, 73, 73, 72, 72,           # 41-50
+    72, 72, 72, 72, 72, 72, 72, 72, 72, 72,            # 51-60
+    72, 72, 72, 72, 72, 72, 72, 72, 70, 70,            # 61-70
+    70, 70                                              # 71-72
+])
+
+WW_PH_IN = jnp.array([
+    5.13, 5.13, 5.13, 5.13, 5.13, 5.13, 5.13, 5.13, 5.13, 5.13,  # 1-10
+    5.13, 5.13, 5.13, 5.13, 5.13, 5.05, 5.05, 5.05, 5.05, 5.05,  # 11-20
+    5.05, 5.05, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40,  # 21-30
+    4.40, 4.40, 4.50, 4.50, 4.50, 4.50, 4.50, 4.50, 4.50, 4.50,  # 31-40
+    4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40,  # 41-50
+    4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40,  # 51-60
+    4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 5.30,  # 61-70
+    5.30, 5.30                                                   # 71-72
+])
+
+WW_C_IN = 55.0  # mmol/l, influent CO2 concentration (assumed constant)
+
+
+def waste_water_path_constraints(cfg: DictConfig):
+    """
+    Factory for the AM2 path constraints g(x) (<= 0 feasible): COD, VFA, upper and lower pH and
+    Z > S2, each normalised by its threshold. Read by the AM2 step and by the pointwise margins.
+    """
+    GAMMA    = float(cfg.model.gamma)
+    COD_MAX  = float(cfg.model.cod_max)
+    S2_MAX   = float(cfg.model.s2_max)
+    PH_MIN   = float(cfg.model.ph_min)
+    PH_MAX   = float(cfg.model.ph_max)
+    K_B      = float(cfg.model.k_b)
+    EPS_Z_S2 = float(cfg.model.eps_z_s2)
+    LOG_FLOOR = 1e-30
+
+    @jit
+    def g(x: jnp.ndarray):
+        x = jnp.ravel(x)
+        Z, S1, S2, C = x[2], x[3], x[4], x[5]
+        pH = jnp.log10(_softplus(Z - S2, beta=20.0)+LOG_FLOOR) - jnp.log10(_softplus(C - Z + S2, beta=20.0)+LOG_FLOOR) - jnp.log10(K_B)
+
+        g_cod   = ((S1 + GAMMA * S2) - COD_MAX) / COD_MAX
+        g_s2    = (S2 - S2_MAX) / S2_MAX
+        g_ph_hi = (pH - PH_MAX) / PH_MAX
+        g_ph_lo = (PH_MIN - pH) / PH_MIN
+        g_zs2   = (S2 + EPS_Z_S2 - Z) / (_smooth_abs(Z) + _smooth_abs(S2))
+        return jnp.array([g_cod, g_s2, g_ph_hi, g_ph_lo, g_zs2])
+
+    return g
+
+
 def _make_waste_water_step(cfg: DictConfig):
     """
     Factory for the JIT-compiled AM2 step, emitting [F | G | R]: state
-    derivatives, five feasibility margins and the -q_m / Q_M_REF stage cost.
+    derivatives, the accumulated constraint violations and the -q_m / Q_M_REF stage cost.
     cfg-dependent constants are resolved eagerly at factory time.
     """
-    # Softening and integrand cap for the signed soft-min margin accumulated in the G block.
-    beta_m = float(cfg.model.get('margin_beta', 50.0))
-    integrand_cap = float(cfg.model.get('margin_cap', 1000.0))
+    # Smoothness of the accumulated constraint violation (beta -> inf recovers the hard max)
+    beta = _resolve_beta(cfg, 'softmax_beta', 50.0)
+    path_constraints = waste_water_path_constraints(cfg)
+    linear_D = bool(cfg.model.get('linear_D', False))
+    # Influent scenario: node k reads day k + day_offset of the influent tables, with a constant CO2 influent
+    day_offset = int(cfg.model.get('day_offset', 0))
+    c_in = float(cfg.model.get('c_in', WW_C_IN))
 
     # Kinetics
     mu_1_max = float(cfg.model.mu_1_max)
@@ -632,55 +703,12 @@ def _make_waste_water_step(cfg: DictConfig):
     k_4 = float(cfg.model.k_4)
     k_5 = float(cfg.model.k_5)
     k_6 = float(cfg.model.k_6)
-    # Constraint thresholds
-    GAMMA    = float(cfg.model.gamma)
-    COD_MAX  = float(cfg.model.cod_max)
-    S2_MAX   = float(cfg.model.s2_max)
-    PH_MIN   = float(cfg.model.ph_min)
-    PH_MAX   = float(cfg.model.ph_max)
-    K_B      = float(cfg.model.k_b)
-    EPS_Z_S2 = float(cfg.model.eps_z_s2)
     LOG_FLOOR = 1e-30
 
     # Reward scaling
     Q_M_REF  = float(cfg.model.q_m_ref)
 
 
-    # Day-indexed
-    CODin = jnp.array([  # g/l
-        9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5,        # 1-10
-        9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5,        # 11-20
-        9.3, 9.3, 14.7, 14.7, 14.7, 14.7, 9.3, 9.3, 9.3, 9.3,    # 21-30
-        4.8, 4.8, 4.8, 4.8, 4.8, 4.8, 4.8, 4.8, 15.0, 15.0,      # 31-40
-        15.0, 10.8, 10.8, 10.8, 10.8, 10.8, 10.8, 10.8, 10.7, 10.7,  # 41-50
-        10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7,  # 51-60
-        10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7, 10.7,  # 61-70
-        9.3, 9.3                                                  # 71-72
-    ])
-
-    VFAin = jnp.array([  # mmol/l
-        93, 93, 93, 93, 93, 93, 93, 93, 93, 93,            # 1-10
-        93, 93, 93, 93, 90, 90, 90, 90, 90, 90,            # 11-20
-        90, 90, 114, 114, 114, 114, 73, 73, 73, 73,        # 21-30
-        38, 38, 38, 38, 38, 38, 38, 38, 113, 113,          # 31-40
-        113, 73, 73, 73, 73, 73, 73, 73, 72, 72,           # 41-50
-        72, 72, 72, 72, 72, 72, 72, 72, 72, 72,            # 51-60
-        72, 72, 72, 72, 72, 72, 72, 72, 70, 70,            # 61-70
-        70, 70                                              # 71-72
-    ])
-
-    pHin = jnp.array([
-        5.13, 5.13, 5.13, 5.13, 5.13, 5.13, 5.13, 5.13, 5.13, 5.13,  # 1-10
-        5.13, 5.13, 5.13, 5.13, 5.13, 5.05, 5.05, 5.05, 5.05, 5.05,  # 11-20
-        5.05, 5.05, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40,  # 21-30
-        4.40, 4.40, 4.50, 4.50, 4.50, 4.50, 4.50, 4.50, 4.50, 4.50,  # 31-40
-        4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40,  # 41-50
-        4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40,  # 51-60
-        4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 4.40, 5.30,  # 61-70
-        5.30, 5.30                                                   # 71-72
-    ])
-
-    Cin = 55.0  # mmol/l, influent CO2 concentration (assumed constant)
 
 
 
@@ -692,15 +720,15 @@ def _make_waste_water_step(cfg: DictConfig):
         z   = jnp.ravel(z)
 
         X1, X2, Z, S1, S2, C = x[0], x[1], x[2], x[3], x[4], x[5]
-        log_D = u[0]
-        D = jnp.exp(log_D)
+        D = u[0] if linear_D else jnp.exp(u[0])
         alpha = aux[0]
         #S1_in, S2_in, pH_in, C_in = z[0], z[1], z[2], z[3]
 
-        S1_in = jnp.take(CODin, node)
-        S2_in = jnp.take(VFAin, node)
-        pH_in = jnp.take(pHin, node)
-        C_in = Cin
+        day = node + day_offset
+        S1_in = jnp.take(WW_COD_IN, day)
+        S2_in = jnp.take(WW_VFA_IN, day)
+        pH_in = jnp.take(WW_PH_IN, day)
+        C_in = c_in
 
         # pH
         Z_in = (K_a / (K_a + 10.0 ** (-pH_in))) * S2_in
@@ -714,7 +742,6 @@ def _make_waste_water_step(cfg: DictConfig):
         phi = co2 + k_h * p_t + (k_6 / kl_a) * mu_2 * X2
         p_c = (phi - jnp.sqrt(LOG_FLOOR + _softplus(phi * phi - 4.0 * k_h * p_t * co2, beta=10.0))) / (2.0 * k_h)
         q_c = kl_a * (co2 - k_h * p_c)
-        pH = jnp.log10(_softplus(Z - S2, beta=20.0)+LOG_FLOOR) - jnp.log10(_softplus(C - Z + S2, beta=20.0)+LOG_FLOOR) - jnp.log10(K_B)
 
         # Mass balances (Eqs. 20-25)
         dX1 = (mu_1 - alpha * D) * X1
@@ -725,15 +752,8 @@ def _make_waste_water_step(cfg: DictConfig):
         dC  = D * (C_in - C)   - q_c           + k_4 * mu_1 * X1 + k_5 * mu_2 * X2
         dxdt = jnp.array([dX1, dX2, dZ, dS1, dS2, dC])
 
-        # Path constraints. 
-        g_cod   = ((S1 + GAMMA * S2) - COD_MAX) / COD_MAX
-        g_s2    = (S2 - S2_MAX) / S2_MAX
-        g_ph_hi = (pH - PH_MAX) / PH_MAX
-        g_ph_lo = (PH_MIN - pH) / PH_MIN
-        g_zs2   = (S2 + EPS_Z_S2 - Z) / (_smooth_abs(Z) + _smooth_abs(S2))
-        g_vec = jnp.array([g_cod, g_s2, g_ph_hi, g_ph_lo, g_zs2])
-        # G accumulates exp(beta_m g); make_waste_water_cons recovers the signed margin from it
-        dgdt = jnp.minimum(jnp.exp(beta_m * g_vec), integrand_cap)
+        # Path constraints, accumulated as violations (0 while satisfied)
+        dgdt = -_softplus_centred(path_constraints(x), beta)
 
         # Stage cost
         q_m = k_6 * mu_2 * X2
@@ -1031,3 +1051,6 @@ case_studies = {'tablet_press': {0: unit_1_dynamics, 1: unit_2_dynamics, 2: unit
                 'waste_water': waste_water_simulator,
                 'hydrogen_export': hydrogen_export_simulator,
                 'biohydrogen': biohydrogen_simulator}
+
+# path-constraint functions g(x), for the case studies whose decomposition margins are pointwise
+path_constraints = {'waste_water': waste_water_path_constraints}

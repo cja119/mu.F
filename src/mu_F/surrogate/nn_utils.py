@@ -20,6 +20,7 @@ from flax import jax_utils
 import optax
 from sklearn.metrics import confusion_matrix
 
+import json
 import logging
 from functools import partial
 from omegaconf import DictConfig
@@ -65,11 +66,12 @@ def resample_inverse_density(D, n_bins: int = 20, seed: int = 0):
 # Neural network regressor
 # ---------------------------------------------------------------------------
 
-def identify_neural_network(hidden_units, output_units, activation_functions, output_activation='identity') -> nn.Module:
+def identify_neural_network(hidden_units, output_units, activation_functions, output_activation='identity',
+                            loss_tau=None, read_outs=1) -> nn.Module:
     """Build a NeuralNetworkEstimator from architecture arguments."""
     return NeuralNetworkEstimator(hidden_units=hidden_units, output_units=output_units,
                                   activation_functions=activation_functions,
-                                  output_activation=output_activation)
+                                  output_activation=output_activation, loss_tau=loss_tau, read_outs=read_outs)
 
 def serialise_model(params, model, x_scalar, y_scalar, model_type, model_data):
     """
@@ -80,6 +82,7 @@ def serialise_model(params, model, x_scalar, y_scalar, model_type, model_data):
     model_data['output_units'] = model.output_units
     model_data['activation_function'] = model.activation_functions
     model_data['output_activation'] = getattr(model, 'output_activation', 'identity')
+    model_data['read_outs'] = getattr(model, 'read_outs', 1)
     model_data['serialized_params'] = to_bytes(params)
     model_data['standardisation_metrics_input'] = StandardisationMetrics(x_scalar.mean_, x_scalar.scale_)
     if model_type == 'regressor':
@@ -233,15 +236,17 @@ class _ScalerShim:
         self.mean_ = np.array(mean)
         self.scale_ = np.array(scale)
 
-def hyperparameter_selection(cfg: DictConfig, D, num_folds: int, model_type, model_surrogate=None, rng_key: random.PRNGKey=jax.random.PRNGKey(0), x_scalar_override=None):
+def hyperparameter_selection(cfg: DictConfig, D, num_folds: int, model_type, model_surrogate=None, rng_key: random.PRNGKey=jax.random.PRNGKey(0), x_scalar_override=None, read_outs=1):
     """
     Cross-validate over (hidden_size, activation), retrain the best on all
-    data, and return the model plus standardised/unstandardised query
-    functions and its serialised payload.
+    data, and return the model plus query functions and its serialised payload.
     """
     if model_type == 'regressor':
         if model_surrogate == 'ctg_surrogate':
             surrogate_cfg = cfg.surrogate.surrogate_ctg.ann
+        elif model_surrogate == 'margin_surrogate':
+            # the margin regressor is the constraint surrogate, so it shares the classifier's settings
+            surrogate_cfg = cfg.surrogate.classifier_args.ann
         else:
             surrogate_cfg = cfg.surrogate.surrogate_forward.ann
     elif model_type == 'classifier':
@@ -253,6 +258,7 @@ def hyperparameter_selection(cfg: DictConfig, D, num_folds: int, model_type, mod
 
     best_hyperparams = {}
     best_avg_loss = float('inf')
+    cv_losses = {}
 
     D = check_dims(D)
 
@@ -268,6 +274,8 @@ def hyperparameter_selection(cfg: DictConfig, D, num_folds: int, model_type, mod
 
     # probability_map uses a sigmoid head on [0, 1]; bypass y-standardisation
     out_af = 'sigmoid' if model_surrogate == 'probability_map_surrogate' else 'identity'
+    # the margin regressor fits a lower quantile of its targets; every other regressor fits the mean
+    loss_tau = cfg.surrogate.get('margin_tau', None) if model_surrogate == 'margin_surrogate' else None
 
     if model_type == 'regressor':
         y_scalar = StandardScaler().fit(D.y)
@@ -282,25 +290,36 @@ def hyperparameter_selection(cfg: DictConfig, D, num_folds: int, model_type, mod
         standard_D = Dataset(standard_X, y_scalar)
 
     # cross-validated hyperparameter selection
-    for hidden_size, af in product(hidden_sizes, afs):
+    candidates = list(product(hidden_sizes, afs))
+    for hidden_size, af in candidates:
         if model_type == 'regressor':
-            model = identify_neural_network(hidden_size, standard_D.y.shape[1], af, output_activation=out_af)
+            model = identify_neural_network(hidden_size, standard_D.y.shape[1], af, output_activation=out_af,
+                                            loss_tau=loss_tau, read_outs=read_outs)
         elif model_type == 'classifier':
             model = identify_neural_network(hidden_size, 2, af)
         else:
             raise NotImplementedError(f"Model type {model_type} not implemented")
+
+        # a single candidate needs no cross-validation
+        if len(candidates) == 1:
+            best_hyperparams = {'hidden_size': hidden_size, 'activation_function': af, 'read_outs': read_outs}
+            best_avg_loss = float('nan')
+            break
         avg_loss = train_nn_surrogate_model(surrogate_cfg, standard_D, model, num_folds, rng_key, model_type=model_type)
+        cv_losses[str(list(hidden_size))] = round(float(avg_loss), 6)
 
         if avg_loss < best_avg_loss:
             best_avg_loss = avg_loss
             best_hyperparams = {
                 'hidden_size': hidden_size,
-                'activation_function': af
+                'activation_function': af,
+                'read_outs': read_outs
             }
 
     # retrain the best hyperparameters on all the data
     if model_type == 'regressor':
-        best_model = identify_neural_network(best_hyperparams['hidden_size'], standard_D.y.shape[1], best_hyperparams['activation_function'], output_activation=out_af)
+        best_model = identify_neural_network(best_hyperparams['hidden_size'], standard_D.y.shape[1], best_hyperparams['activation_function'], output_activation=out_af,
+                                             loss_tau=loss_tau, read_outs=best_hyperparams['read_outs'])
         best_hyperparams['output_units'] = standard_D.y.shape[1]
     elif model_type == 'classifier':
         best_model = identify_neural_network(best_hyperparams['hidden_size'], 2, best_hyperparams['activation_function'])
@@ -308,11 +327,14 @@ def hyperparameter_selection(cfg: DictConfig, D, num_folds: int, model_type, mod
     else:
         raise NotImplementedError(f"Model type {model_type} not implemented")
 
-    # hold out one fold for early-stopping validation
-    kf_final = KFold(n_splits=num_folds, shuffle=True, random_state=0)
-    train_idx, val_idx = next(kf_final.split(standard_D.X))
-    train_D = Dataset(standard_D.X[train_idx], standard_D.y[train_idx])
-    val_D = Dataset(standard_D.X[val_idx], standard_D.y[val_idx])
+    # a plateau schedule fits all the data to convergence on its own loss; otherwise one fold is held out for validation
+    if _uses_plateau(surrogate_cfg):
+        train_D = val_D = standard_D
+    else:
+        kf_final = KFold(n_splits=num_folds, shuffle=True, random_state=0)
+        train_idx, val_idx = next(kf_final.split(standard_D.X))
+        train_D = Dataset(standard_D.X[train_idx], standard_D.y[train_idx])
+        val_D = Dataset(standard_D.X[val_idx], standard_D.y[val_idx])
     best_params, _, _ = train(surrogate_cfg, best_model, train_D, val_D, model_type=model_type)
 
     opt_model = partial(best_model.apply, best_params)
@@ -322,8 +344,10 @@ def hyperparameter_selection(cfg: DictConfig, D, num_folds: int, model_type, mod
     best_training_performance = getattr(train, 'last_training_performance', {})
     logging.info(
         f"training_performance ({model_type}): {best_training_performance} "
+        f"| surrogate={model_surrogate} "
         f"| best_hyperparams={best_hyperparams} "
-        f"| best_avg_val_loss={float(best_avg_loss):.4g}"
+        f"| best_avg_val_loss={float(best_avg_loss):.4g} "
+        f"| cv_losses={json.dumps(cv_losses)}"
     )
 
     serialised_model = serialise_model(best_params, best_model, x_scalar, y_scalar, model_type, {})
@@ -400,7 +424,7 @@ def train_nn_surrogate_model(cfg: DictConfig, D, model: nn.Module, num_folds: in
         elif getattr(model, 'output_activation', 'identity') == 'sigmoid':
             fold_loss = _bce(y_val, y_pred)
         elif model_type == 'regressor':
-            fold_loss = jnp.mean(jnp.square(y_val - y_pred))
+            fold_loss = _regression_loss(y_val, y_pred, getattr(model, 'loss_tau', None))
         else:
             raise NotImplementedError(f"Model type {model_type} not implemented")
 
@@ -413,6 +437,8 @@ def train_nn_surrogate_model(cfg: DictConfig, D, model: nn.Module, num_folds: in
     return avg_loss
 
        
+SOFTMIN_BETA = 50.0                     # sharpness of the read-out soft-min, in standardised output units
+
 _OUTPUT_AFS = {'identity': (lambda x: x), 'sigmoid': nn.sigmoid,
                'relu': nn.relu, 'tanh': nn.tanh, 'gelu': nn.gelu}
 
@@ -442,6 +468,8 @@ class NeuralNetworkEstimator(nn.Module):
     output_units: int
     activation_functions: list
     output_activation: str = 'identity'
+    loss_tau: float = None              # pinball quantile level of the training loss; None is MSE
+    read_outs: int = 1                  # read-outs per output, combined by a sharp soft-min when > 1
 
     # ---- External Methods ----
 
@@ -453,7 +481,7 @@ class NeuralNetworkEstimator(nn.Module):
         or a per-layer list of strings (length must match
         `len(hidden_units)`).
         """
-        self.layers = [nn.Dense(h) for h in self.hidden_units] + [nn.Dense(self.output_units)]
+        self.layers = [nn.Dense(h) for h in self.hidden_units] + [nn.Dense(self.output_units * self.read_outs)]
 
         # Broadcast a scalar string to all hidden layers; a list-like is taken as-is.
         if isinstance(self.activation_functions, str):
@@ -475,12 +503,15 @@ class NeuralNetworkEstimator(nn.Module):
 
 
     def __call__(self, x):
-        """Forward pass applying each layer then its activation (flax hook)."""
-        for i, (layer, af) in enumerate(zip(self.layers, self.afs)):
-            x = layer(x)
-            x = af(x)
+        """Forward pass applying each layer then its activation, with the read-outs soft-minned before the output activation (flax hook)."""
+        for layer, af in zip(self.layers[:-1], self.afs[:-1]):
+            x = af(layer(x))
+        x = self.layers[-1](x)
 
-        return x
+        if self.read_outs > 1:
+            x = x.reshape(x.shape[:-1] + (self.output_units, self.read_outs))
+            x = -jax.nn.logsumexp(-SOFTMIN_BETA * x, axis=-1) / SOFTMIN_BETA
+        return self.afs[-1](x)
 
 
 def _bce(y, p, eps=1e-6):
@@ -493,13 +524,24 @@ def _bce(y, p, eps=1e-6):
     return -jnp.mean(y * jnp.log(p) + (1.0 - y) * jnp.log1p(-p))
 
 
+def _regression_loss(y, y_pred, tau=None):
+    """
+    MSE, or the pinball loss at quantile level tau, which fits the tau-quantile of the labels so
+    the prediction sits below the truth wherever the network cannot resolve it.
+    """
+    r = y - y_pred
+    if tau is None:
+        return jnp.mean(jnp.square(r))
+    return jnp.mean(jnp.maximum(tau * r, (tau - 1.0) * r))
+
+
 @partial(jit, static_argnames=('model',))
 def _loss_fn_regressor(params, model, batch):
-    """Regression loss: BCE for a sigmoid head, otherwise MSE."""
+    """Regression loss: BCE for a sigmoid head, otherwise _regression_loss."""
     y_pred = model.apply(params, batch['X'])
     if getattr(model, 'output_activation', 'identity') == 'sigmoid':
         return _bce(batch['y'], y_pred)          # probability target -> BCE
-    return jnp.mean(jnp.square(batch['y'] - y_pred))
+    return _regression_loss(batch['y'], y_pred, getattr(model, 'loss_tau', None))
 
 
 @partial(jit, static_argnames=('model',))
@@ -596,22 +638,64 @@ class _ScanEarlyStopping:
         )
 
 
+@struct.dataclass
+class _ScanPlateau:
+    """Reduce-on-plateau learning rate that threads through lax.scan.
+
+    Cuts the learning rate by factor whenever the monitored loss has not improved by rtol (relative)
+    for patience epochs, and flags convergence once the rate falls below lr_min.
+
+    """
+
+    factor: float = struct.field(pytree_node=False)
+    patience: int = struct.field(pytree_node=False)
+    rtol: float = struct.field(pytree_node=False)
+    lr_min: float = struct.field(pytree_node=False)
+    lr: jnp.ndarray = struct.field(pytree_node=True)
+    best_metric: jnp.ndarray = struct.field(pytree_node=True)
+    patience_count: jnp.ndarray = struct.field(pytree_node=True)
+    should_stop: jnp.ndarray = struct.field(pytree_node=True)
+
+    # ---- External Methods ----
+
+    @classmethod
+    def create(cls, lr, factor, patience, rtol, lr_min, *, dtype=jnp.float32):
+        """Initial state at learning rate lr; dtype matches the monitored loss."""
+        return cls(factor=float(factor), patience=int(patience), rtol=float(rtol), lr_min=float(lr_min),
+                   lr=jnp.asarray(lr, dtype=dtype), best_metric=jnp.asarray(jnp.inf, dtype=dtype),
+                   patience_count=jnp.asarray(0, dtype=jnp.int32), should_stop=jnp.asarray(False))
+
+    def update(self, metric):
+        """
+        Advance on a new loss: a stall of patience epochs cuts the rate and restarts the count,
+        and a rate below lr_min means converged.
+        """
+        improved = jnp.isinf(self.best_metric) | (self.best_metric - metric > self.rtol * jnp.abs(self.best_metric))
+        count = jnp.where(improved, 0, self.patience_count + 1)
+        cut = count >= self.patience
+        lr = jnp.where(cut, self.lr * self.factor, self.lr)
+        return self.replace(lr=lr, best_metric=jnp.where(improved, metric, self.best_metric),
+                            patience_count=jnp.where(cut, 0, count).astype(jnp.int32), should_stop=lr < self.lr_min)
+
+
 def _architecture_key(model):
     """Hashable signature for compile-cache keying."""
     return (
         tuple(getattr(model, 'hidden_units', ()) or ()),
         getattr(model, 'output_units', None),
         tuple(getattr(model, 'activation_functions', ()) or ()),
+        getattr(model, 'loss_tau', None),
+        getattr(model, 'read_outs', 1),
     )
 
 
 _TRAIN_PMAP_CACHE: Dict = {}
 
 
-def _build_fused_train_pmap(model, model_type, num_devices, num_epochs, dispatch):
+def _build_fused_train_pmap(model, model_type, num_devices, num_epochs, dispatch, plateau=False):
     """
     Build a pmap/vmap/serial wrapper around the epoch scan for one
-    (architecture, model_type, num_devices, num_epochs, dispatch) signature,
+    (architecture, model_type, num_devices, num_epochs, dispatch, plateau) signature,
     cached in _TRAIN_PMAP_CACHE.
     """
     if model_type == 'regressor':
@@ -634,7 +718,7 @@ def _build_fused_train_pmap(model, model_type, num_devices, num_epochs, dispatch
         elif getattr(model, 'output_activation', 'identity') == 'sigmoid':
             out = _bce(valid_y, y_pred)
         else:
-            out = jnp.mean(jnp.square(valid_y - y_pred))
+            out = _regression_loss(valid_y, y_pred, getattr(model, 'loss_tau', None))
         return out.astype(loss_dtype)
 
     devices = [d for i, d in enumerate(jax.devices()) if i < num_devices]
@@ -647,28 +731,39 @@ def _build_fused_train_pmap(model, model_type, num_devices, num_epochs, dispatch
         """
 
         def epoch_body(carry, epoch_idx):
-            state, es, done, converged_at = carry
+            state, es, done, converged_at, best_params = carry
 
             def do_epoch():
                 loss, grads = grad_fn(state.params, model, minibatch)
                 grads = lax.pmean(grads, "device")
                 new_state = state.apply_gradients(grads=grads)
                 loss_avg = lax.pmean(loss, "device").astype(loss_dtype)
-                val_loss = _val_loss(new_state.params, valid_X, valid_y)
+                # a plateau fit holds nothing out, so it monitors the full-data loss the step already computed
+                val_loss = loss_avg if plateau else _val_loss(new_state.params, valid_X, valid_y)
                 new_es = es.update(val_loss)
+                if plateau:
+                    # the plateau's rate drives the next epoch's step
+                    lr = new_es.lr.astype(new_state.opt_state.hyperparams['learning_rate'].dtype)
+                    hyper = dict(new_state.opt_state.hyperparams, learning_rate=lr)
+                    new_state = new_state.replace(opt_state=new_state.opt_state._replace(hyperparams=hyper))
                 new_done = done | new_es.should_stop
                 # freeze converged_at at the first step we flip to done
                 just_converged = new_done & (~done)
                 new_converged_at = jnp.where(just_converged, epoch_idx, converged_at)
+                # keep the parameters of the best monitored loss so far
+                improved = new_es.best_metric < es.best_metric
+                # the plateau's loss is the step's own, taken at the parameters before the update
+                scored = state.params if plateau else new_state.params
+                new_best = jax.tree_util.tree_map(lambda n, o: jnp.where(improved, n, o), scored, best_params)
                 return (
-                    (new_state, new_es, new_done, new_converged_at),
+                    (new_state, new_es, new_done, new_converged_at, new_best),
                     (loss_avg, val_loss),
                 )
 
             def skip_epoch():
                 z = jnp.zeros((), dtype=loss_dtype)
                 return (
-                    (state, es, done, converged_at),
+                    (state, es, done, converged_at, best_params),
                     (z, z),
                 )
 
@@ -679,11 +774,12 @@ def _build_fused_train_pmap(model, model_type, num_devices, num_epochs, dispatch
             init_es,
             jnp.asarray(False),
             jnp.asarray(num_epochs, dtype=jnp.int32),
+            state.params,
         )
-        (state_f, es_f, _done_f, converged_at), (losses, val_losses) = lax.scan(
+        (state_f, es_f, _done_f, converged_at, best_f), (losses, val_losses) = lax.scan(
             epoch_body, init_carry, jnp.arange(num_epochs, dtype=jnp.int32),
         )
-        return state_f, losses, val_losses, es_f, converged_at
+        return state_f.replace(params=best_f), losses, val_losses, es_f, converged_at
 
     in_axes  = (None, 0, None, None, None)
     out_axes = 0
@@ -722,18 +818,19 @@ def _build_fused_train_pmap(model, model_type, num_devices, num_epochs, dispatch
     )
 
 
-def _get_or_build_train_pmap(model, model_type, num_devices, num_epochs, dispatch):
-    """Memoised factory — one compile per arch × model_type × devices × epochs × dispatch."""
+def _get_or_build_train_pmap(model, model_type, num_devices, num_epochs, dispatch, plateau=False):
+    """Memoised factory — one compile per arch × model_type × devices × epochs × dispatch × schedule."""
     key = (
         _architecture_key(model),
         str(model_type),
         int(num_devices),
         int(num_epochs),
         str(dispatch),
+        bool(plateau),
     )
     fn = _TRAIN_PMAP_CACHE.get(key)
     if fn is None:
-        fn = _build_fused_train_pmap(model, model_type, num_devices, num_epochs, dispatch)
+        fn = _build_fused_train_pmap(model, model_type, num_devices, num_epochs, dispatch, plateau)
         _TRAIN_PMAP_CACHE[key] = fn
     return fn
 
@@ -744,20 +841,18 @@ def train(cfg, model, data, valid_data, model_type):
     a single cached pmap(scan) dispatch, returning the trained params,
     model and loss history.
     """
-    # define optimiser
-    if cfg.decaying_lr_and_clip_param:
-        lr = optax.linear_schedule(
-            init_value=cfg.learning_rate,
-            end_value=cfg.terminal_lr,
-            transition_steps=cfg.num_epochs,
-        )
+    # define optimiser: a plateau schedule keeps the rate in the optimiser state so the scan can cut it
+    plateau = _uses_plateau(cfg)
+    if plateau:
+        tx = optax.inject_hyperparams(optax.adamw)(learning_rate=cfg.learning_rate,
+                                                   weight_decay=getattr(cfg, 'weight_decay', 0.0))
     else:
-        lr = cfg.learning_rate
+        lr = (optax.linear_schedule(init_value=cfg.learning_rate, end_value=cfg.terminal_lr, transition_steps=cfg.num_epochs)
+              if cfg.decaying_lr_and_clip_param else cfg.learning_rate)
+        tx = optax.adamw(lr, weight_decay=getattr(cfg, 'weight_decay', 0.0))
 
-    tx = optax.adamw(lr, weight_decay=getattr(cfg, 'weight_decay', 0.0))
-
-    # initialise parameters + TrainState
-    params = get_initial_params(jax.random.PRNGKey(0), data, model)
+    # initialise parameters + TrainState; healing retrains a stuck fit from another init_seed
+    params = get_initial_params(jax.random.PRNGKey(int(cfg.get('init_seed', 0))), data, model)
     state = train_state.TrainState.create(
         apply_fn=model.apply,
         params=params,
@@ -770,16 +865,22 @@ def train(cfg, model, data, valid_data, model_type):
     minibatches = minibatch_reshape(minibatches)
     actual_num_devices = int(minibatches['X'].shape[0])
 
-    init_es = _ScanEarlyStopping.create(
-        min_delta=cfg.min_delta,
-        patience=cfg.patience,
-        dtype=jnp.asarray(0.0).dtype,
-    )
+    # a plateau schedule stops once converged (num_epochs is then only a cap); a decaying rate runs its whole
+    # schedule; either way the best-loss parameters are kept
+    if plateau:
+        init_es = _ScanPlateau.create(cfg.learning_rate, cfg.plateau.factor, cfg.plateau.patience, cfg.plateau.rtol,
+                                      cfg.terminal_lr, dtype=jnp.asarray(0.0).dtype)
+    else:
+        init_es = _ScanEarlyStopping.create(
+            min_delta=cfg.min_delta,
+            patience=cfg.num_epochs if cfg.decaying_lr_and_clip_param else cfg.patience,
+            dtype=jnp.asarray(0.0).dtype,
+        )
 
     # cached dispatch; defaults to 'pmap', overridable via cfg.dispatch
     fused_train = _get_or_build_train_pmap(
         model, model_type, actual_num_devices, int(cfg.num_epochs),
-        str(getattr(cfg, "dispatch", "pmap")),
+        str(getattr(cfg, "dispatch", "pmap")), plateau,
     )
 
     # one dispatch for the whole training run
@@ -831,6 +932,7 @@ def train(cfg, model, data, valid_data, model_type):
     if model_type == 'regressor':
         mse = jnp.mean(jnp.square(data.y - model.apply(state.params, data.X)))
         training_performance = {
+            "epochs": converged_at,
             "mse": mse,
             "standardised_mape": jnp.mean(
                 jnp.abs((data.y - model.apply(state.params, data.X)) / data.y)
@@ -844,6 +946,11 @@ def train(cfg, model, data, valid_data, model_type):
     return state.params, model, loss_history
 
 
+def _uses_plateau(cfg):
+    """True when the surrogate's ann block asks for a reduce-on-plateau learning rate."""
+    return str(cfg.get('lr_schedule', 'linear')) == 'plateau'
+
+
 def get_serial_state_params(params):
     """Strip the leading pmap device axis from each replicated parameter."""
     return {'params': {layer: {mod: val[0] for mod,val in layer_v.items() } for layer, layer_v in params['params'].items()}}
@@ -854,41 +961,13 @@ def minibatch_reshape(batches):
     return {'X': jnp.vstack([batch['X'].reshape(1,-1,batch['X'].shape[-1]) for batch in batches if batch['X'].shape[0]==batches[0]['X'].shape[0]]), 'y': jnp.vstack([batch['y'].reshape(1,-1,batch['y'].shape[-1]) for batch in batches if batch['X'].shape[0]==batches[0]['X'].shape[0]])}
 
 def create_minibatches(dataset, batch_size, num_devices=1):
-    """Split a Dataset into at most num_devices minibatches for device sharding."""
+    """Split a Dataset into at most num_devices equal minibatches, one per device; fewer than num_devices rows are left over."""
     num_examples = dataset.X.shape[0]
-    num_batches = num_examples // batch_size
+    num_batches = max(1, min(num_devices, num_examples // batch_size))
+    size = num_examples // num_batches
 
-    if num_batches > num_devices:
-        num_batches = num_devices
-        if num_devices == 1:
-            batch_size = num_examples
-        else:
-            batch_size = num_examples // (num_devices-1)
-
-    minibatches = []
-    for i in range(num_batches):
-        start = i * batch_size
-        end = start + batch_size
-        if end > num_examples-1:
-            end = num_examples-1
-        minibatch = {'X': dataset.X[start:end], 'y': dataset.y[start:end]}
-        minibatches.append(minibatch)
-
-
-    # leftover examples form an extra minibatch
-    if num_examples % batch_size != 0:
-        if num_devices == 1:
-            start = num_batches * batch_size
-            minibatch = {'X': dataset.X[start:], 'y': dataset.y[start:]}
-            minibatches.append(minibatch)
-        else:
-            # upsample
-            start = num_batches * batch_size
-            num_remaining = start - (batch_size - (num_examples % batch_size))
-            minibatch = {'X': dataset.X[num_remaining:], 'y': dataset.y[num_remaining:]}
-            minibatches.append(minibatch)
-
-    return [minibatches[batch] for batch in range(min(num_devices, len(minibatches)))]
+    return [{'X': dataset.X[i * size:(i + 1) * size], 'y': dataset.y[i * size:(i + 1) * size]}
+            for i in range(num_batches)]
 
 
 def _ann_mapp(y):
@@ -945,7 +1024,7 @@ def build_ann(cfg, model_data, model_class):
     x_mean = x_standardisation.mean
     x_std = x_standardisation.std
 
-    model = NeuralNetworkEstimator(hidden_units=model_data['hidden_units'], output_units=model_data['output_units'], activation_functions=model_data['activation_function'], output_activation=model_data.get('output_activation', 'identity'))
+    model = NeuralNetworkEstimator(hidden_units=model_data['hidden_units'], output_units=model_data['output_units'], activation_functions=model_data['activation_function'], output_activation=model_data.get('output_activation', 'identity'), read_outs=model_data.get('read_outs', 1))
     params = get_initial_params_serial(jax.random.PRNGKey(0), x_mean.reshape(1,-1), model)
     params = from_bytes(params, model_data['serialized_params'])
 

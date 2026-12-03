@@ -45,6 +45,11 @@ class Initialisation(ABC):
                 samples, constraints, eks_data, uncertain_params
             )
 
+        # the boxes also hold the states closed-loop MPC drives the plant through
+        if self.cfg.init.get('mpc_bounds', False):
+            _, mpc_eks = self.network_simulator.get_data(self.mpc_samples(), uncertain_params)
+            eks_data = self._merge_eks(eks_data, mpc_eks)
+
         self.update_eks_data(eks_data)
         for node in self.graph.nodes():
             self.graph.nodes[node]["fn_evals"] = self.network_simulator.function_evaluations[node]
@@ -245,6 +250,34 @@ class Initialisation(ABC):
             self.graph.edges[edge[0], edge[1]]["input_data_bounds"] = self.approximator(eks_data[edge], self.cfg)
 
         return
+
+    def mpc_samples(self):
+        """
+        One sample [u_0, ..., u_N-1, a] per init.mpc_alphas: the controls of a closed-loop shrinking-horizon
+        MPC on the case study's CasADi model, so the network simulator returns the states MPC visits.
+        """
+        from mu_F.mpc.models import models
+        from mu_F.mpc.problems import ShrinkingHorizonOCP
+
+        model = models[self.cfg.case_study.case_study](self.cfg)
+        rows = []
+        for alpha in self.cfg.init.mpc_alphas:
+            ocp = ShrinkingHorizonOCP(self.cfg, model, opts=self.cfg.mpc_solver)
+            a = np.array([float(alpha)])
+            controls = self._closed_loop(ocp, np.asarray(self.cfg.model.root_node_inputs[0], dtype=float), a)
+            rows.append(np.concatenate([controls.T.reshape(-1), a]))
+            logging.info(f"Initialisation: MPC controls at alpha {alpha} added to the bound samples")
+        return jnp.asarray(np.stack(rows))
+
+    @staticmethod
+    def _closed_loop(ocp, x0, a):
+        """Controls (n_u, N) of the shrinking-horizon MPC applied stage by stage, its own model standing in for the plant."""
+        controls, x = [], x0
+        for node in range(ocp.n_stages):
+            u, _, _ = ocp.solve(node, x, a)
+            x = ocp.roll_forward(u.reshape(-1, 1), x, a, node)[:, -1]
+            controls.append(u)
+        return np.stack(controls, axis=1)
 
     def sample_design_space(self):
         """

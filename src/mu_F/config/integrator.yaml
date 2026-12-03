@@ -37,3 +37,22 @@ aux_evaluation: null
 
 log_level: INFO
 
+
+# A backward pass resumes from this saved graph: its characterised nodes are grafted, the rest are solved.
+resume_graph: null
+
+# Per-node health checks after each backward node, with retrains and re-solves on a miss (also read by mu_F.heal).
+healing:
+  enabled: false
+  max_resolves: 1             # re-solves of a node that still misses after its retrains
+  max_retrains: 2             # retrains of a failed fit, each from a new initialisation
+  sqp_min: 0.70               # converged share of a node's SQP solves
+  volume_drop: 0.1            # evidence below this fraction of the previous node's
+  collapse_min: 0.005         # input-box width below this fraction of its magnitude
+  fail_max: 0.01              # share of sampled points lost to failed integrations
+  margin_outlier: 2.0         # margin-network loss above this multiple of the earlier nodes' median
+  sign_min: 0.95              # cost-to-go control-slope sign agreement with its data
+  stall_seconds: 600          # watchdog: silence before the stack is inspected
+  max_restarts: 5             # watchdog restarts per backward pass, each with the next sampler seed
+  rounds: 3                   # backward pass, rollouts and box widening per heal run
+  rollout_alphas: [0.5, 0.75, 1.0]

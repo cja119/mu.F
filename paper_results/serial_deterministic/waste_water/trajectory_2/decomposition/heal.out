@@ -1,0 +1,6 @@
+/opt/miniconda3/envs/mu_F/lib/python3.12/site-packages/hydra/_internal/defaults_list.py:251: UserWarning: In 'integrator': Defaults list is missing `_self_`. See https://hydra.cc/docs/1.2/upgrades/1.0_to_1.1/default_composition_order for more information
+  warnings.warn(msg, UserWarning)
+stall: a solve never returned; restarting from /Users/cja119/Documents/mu.F/paper_results/serial_deterministic/waste_water/trajectory_2/decomposition/heal_round0/graph_backward_iterate_0_node_28.pickle with sampler seed 1990
+stall: a solve never returned; restarting from /Users/cja119/Documents/mu.F/paper_results/serial_deterministic/waste_water/trajectory_2/decomposition/heal_round0/graph_backward_iterate_0_node_17.pickle with sampler seed 1991
+stall: a solve never returned; restarting from /Users/cja119/Documents/mu.F/paper_results/serial_deterministic/waste_water/trajectory_2/decomposition/heal_round0/graph_backward_iterate_0_node_7.pickle with sampler seed 1992
+round 0: rollout states outside the boxes of nodes [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29], resuming from the widened graph

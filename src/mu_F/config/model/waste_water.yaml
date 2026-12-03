@@ -51,13 +51,20 @@ q_m_ref: 100.0
 
 alpha: 0.5
 
+# The control is the dilution rate D itself rather than log D
+linear_D: true
+
+# Influent scenario: node k reads day k + day_offset of the influent tables; trajectory 1 is (0, 55), trajectory 2 is (30, 95)
+day_offset: 0
+c_in: 55.0
+
 integration:
   scheme: Kvaerno5
   step_size_controller: pid
   t0: 0
   tf: 1.0
   dt0: Null
-  max_steps: 100000
+  max_steps: 1000
   vmap_chunk_size: 0
 
 
@@ -75,12 +82,8 @@ softmax_beta:
   decomposition: 1000
   monolithic: 1000
 
-# Soft-min path margin: the G block accumulates exp(beta * g), and the constraint is
-# the signed worst-case margin m_j = -(1/beta) log <exp(beta g_j)>_t.
-margin_beta: 50.0
-
-# Bounds the accumulator's derivative, so it also floors the margin at -log(cap)/beta.
-margin_cap: 1000.0
+# Decomposition margins are the worst value of g_j over a uniform grid along each stage; the monolithic integrates the violation
+pointwise_margins: true
 
 # Smoothness for the edge clip (per method; higher -> closer to hard clip).
 edge_clip_beta:

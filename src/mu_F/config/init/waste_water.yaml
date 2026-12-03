@@ -9,3 +9,7 @@ n_children_per_best: 16           # Children generated per best sample
 perturbation_scale: 0.15          # Fraction of bound range for perturbation std
 n_iterations: 16                  # Number of refinement iterations
 
+
+# The state boxes also cover the trajectories closed-loop MPC takes at these alphas (controls stay in KS_bounds)
+mpc_bounds: true
+mpc_alphas: [0.5, 0.75, 1.0]

@@ -133,7 +133,7 @@ def parallel_thread(thread_fn, *, in_axes, devices, dispatch: str):
         return jax.pmap(inner, in_axes=in_axes, out_axes=0, devices=devices)
 
     if dispatch == "vmap":
-        return jax.jit(jax.vmap(inner, in_axes=in_axes, out_axes=0))
+        return _flat_dispatch(inner, in_axes=in_axes)
 
     if dispatch == "serial":
         return _serial_dispatch(inner, in_axes=in_axes)
@@ -141,6 +141,23 @@ def parallel_thread(thread_fn, *, in_axes, devices, dispatch: str):
     raise ValueError(
         f"Unknown dispatch={dispatch!r}; expected 'pmap', 'vmap', or 'serial'"
     )
+
+
+def _flat_dispatch(inner, *, in_axes):
+    """
+    One jit'd vmap over the flattened (shard, sample) axis: the shard axis buys nothing on a
+    single device, so it is folded into the sample batch and restored on the outputs.
+    """
+    axes_tuple = in_axes if isinstance(in_axes, tuple) else (in_axes,)
+
+    @jax.jit
+    def _run(*args):
+        W, n = next(a.shape[:2] for a, ax in zip(args, axes_tuple) if ax is not None)
+        flat = inner(*(a.reshape((W * n,) + a.shape[2:]) if ax is not None else a
+                       for a, ax in zip(args, axes_tuple)))
+        return jax.tree_util.tree_map(lambda x: x.reshape((W, n) + x.shape[1:]), flat)
+
+    return _run
 
 
 def _serial_dispatch(inner, *, in_axes):

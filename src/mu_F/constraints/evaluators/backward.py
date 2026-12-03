@@ -14,7 +14,9 @@ from mu_F.constraints.evaluators.base import (
     skip_if_masked,
 )
 from mu_F.constraints.utils import (
+    MARGIN_BOUNDS,
     get_successor_inputs,
+    margin_gate,
     mask_surrogate,
     pad_to_multiple,
     batch_mask,
@@ -24,6 +26,7 @@ from mu_F.constraints.utils import (
 from mu_F.solvers.integer_nlp import (
     IntegerNLPSpec,
     IntegerProblem,
+    _augment_p,
     solve_integer_nlp_batched,
 )
 from mu_F.solvers.mixed_integer import resolve_integer_spec
@@ -70,6 +73,9 @@ class BackwardEvaluator(BaseEvaluator):
         self.aux_indices: dict    = {}
         self.fix_indices: dict    = {}
         self.n_fix: dict          = {}
+        self.screened: dict       = {}    # successor's best margin over the Sobol screening designs
+        self.margin_at: dict      = {}    # successor's margin at a given design
+        self.param_boxes: dict    = {}    # successor's characterised box over its parametric inputs
         super().__init__(cfg, graph, node)
         self._thread_node_local = self.evaluate_node_local
         self._thread_graph_wide = self.evaluate_graph_wide
@@ -126,38 +132,27 @@ class BackwardEvaluator(BaseEvaluator):
         int_indices = np.array(int_dims, dtype=int)
         n_int = int(int_indices.size)
 
-        # Multi-head resolution: single-head ANN or K-head cluster classifier.
-        n_heads, classifier = _resolve_classifier(self.cfg, self.graph, succ)
-
         # Continuous-only bounds: drop fix/aux/int slots.
         decision_bounds = self.graph.nodes[succ]['extendedDS_bounds'].copy()
         drop = np.concatenate([fix_indices, int_indices]).astype(int)
         lb = jnp.delete(jnp.asarray(decision_bounds[0]), drop, axis=1).reshape(-1)
         ub = jnp.delete(jnp.asarray(decision_bounds[1]), drop, axis=1).reshape(-1)
-        bounds = [lb, ub]
-        n_d_cont = int(lb.size)
+
+        objective, constraint, bounds, n_heads, n_constraints = self._recoverability_problem(
+            succ, ndim, input_indices, aux_indices, int_indices, [lb, ub])
+        n_d_cont = int(bounds[0].size)
         n_params = n_fix + n_int + n_heads
 
-        # Classifier is the objective in this box-only NLP; aggregator from n_heads.
-        objective = mask_surrogate(
-            classifier,
-            ndim=ndim,
-            fix_ind=input_indices,
-            aux_ind=aux_indices,
-            int_ind=int_indices,
-            n_heads=n_heads,
-        )
-
         factory = build_factory(
-            objective, None, bounds,
+            objective, constraint, bounds,
             n_decision=n_d_cont,
             n_params=n_params,
-            n_constraints=0,
+            n_constraints=n_constraints,
             feasibility_tol=self.feasibility_tol,
             optimality_tol=self.optimality_tol,
             max_iter=self.max_iter,
         )
-        screener = build_penalty_screener(objective, None, self.screen_penalty)
+        screener = build_penalty_screener(objective, constraint, self.screen_penalty)
         sobol_pool = precompute_sobol_pool(bounds, n_d_cont, self.n_sobol_screen)
 
         integer_problem = IntegerProblem.from_cfg(
@@ -179,6 +174,49 @@ class BackwardEvaluator(BaseEvaluator):
         self.aux_indices[succ]   = aux_indices
         self.fix_indices[succ]   = fix_indices
         self.n_fix[succ]         = n_fix
+        if self.cfg.surrogate.get('margin_regressor', False):
+            margin = lambda d, p: -objective(d, p)
+            self.screened[succ], self.margin_at[succ] = self._screening_bound(self.specs[succ], margin, sobol_pool)
+            self.param_boxes[succ] = (jnp.asarray(decision_bounds[0])[0, fix_indices],
+                                      jnp.asarray(decision_bounds[1])[0, fix_indices])
+
+    @staticmethod
+    def _screening_bound(spec, margin, pool):
+        """
+        Best margin over the Sobol screening designs (a lower bound on the maximum that never
+        fails), and the margin at a given design, both batched over states.
+        """
+        def screened(y):
+            p = _augment_p(spec, y)[0]
+            return jnp.max(jax.vmap(margin, in_axes=(0, None))(pool, p))
+
+        def margin_at(d, y):
+            return margin(d, _augment_p(spec, y)[0])
+        return jax.vmap(screened), jax.vmap(margin_at)
+
+    def _recoverability_problem(self, succ, ndim, input_indices, aux_indices, int_indices, bounds):
+        """
+        Successor sub-problem as (objective, constraint, bounds, n_heads, n_constraints): its
+        worst margin maximised over the design box, otherwise the box-only classifier minimisation.
+        """
+        if self.cfg.surrogate.get('margin_regressor', False):
+            gate = margin_gate(self.graph, succ, ndim, input_indices, aux_indices, int_indices)
+            return (lambda x, p: gate(x, p)[0]), None, bounds, 0, 0
+
+        n_heads, classifier = _resolve_classifier(self.cfg, self.graph, succ)
+        objective = mask_surrogate(classifier, ndim=ndim, fix_ind=input_indices,
+                                   aux_ind=aux_indices, int_ind=int_indices, n_heads=n_heads)
+        return objective, None, bounds, n_heads, 0
+
+    @staticmethod
+    def _sanitise_margin(objective, success, screened):
+        """
+        Negated margin kept only where the solve is viable and the margin lies in MARGIN_BOUNDS,
+        and never below the screening bound; elsewhere the screening bound stands in.
+        """
+        m = -objective
+        ok = success & (m >= MARGIN_BOUNDS[0]) & (m <= MARGIN_BOUNDS[1])
+        return -jnp.where(ok, jnp.maximum(m, screened), screened)
 
     # Build — graph-wide (post-process lower classifier).
     def _build_graph_wide(self, key) -> None:
@@ -256,8 +294,19 @@ class BackwardEvaluator(BaseEvaluator):
                 if aux_s is not None and aux_s.size > 0:
                     ys = jnp.concatenate([ys, aux_s], axis=-1)
                 # ys is (n_theta, n_y); module-level solver caches one program per spec.
-                per_theta = solve_integer_nlp_batched(self.specs[succ], ys)
-                evals.append(per_theta.objective.reshape(-1, 1))
+                if succ in self.screened:
+                    lo, hi = self.param_boxes[succ]
+                    inside = jnp.all((ys >= lo) & (ys <= hi), axis=-1)            # (n_theta,)
+                    per_theta = solve_integer_nlp_batched(self.specs[succ], jnp.clip(ys, lo, hi))
+                    # the margin at the returned design under the true, unclipped parameters
+                    d_star = per_theta.x.reshape(ys.shape[0], -1)
+                    objective = self._sanitise_margin(-self.margin_at[succ](d_star, ys),
+                                                      per_theta.success.reshape(-1) & inside,
+                                                      self.screened[succ](ys))
+                else:
+                    per_theta = solve_integer_nlp_batched(self.specs[succ], ys)
+                    objective = per_theta.objective.reshape(-1)
+                evals.append(objective.reshape(-1, 1))
                 viable.append(per_theta.success.reshape(-1, 1))
                 converged.append(per_theta.kkt_converged.reshape(-1, 1))
             return (shaping_function(jnp.hstack(evals), self.cfg),
@@ -302,25 +351,8 @@ def _get_evaluator(cfg, graph, node) -> BackwardEvaluator:
     return evaluator
 
 
-def backward_constraint_evaluator(outputs, aux, cfg, graph, node):
-    """
-    Top-level backward feasibility evaluator; threads samples across CPU
-    devices via pmap.  Trailing None keeps tuple parity with the unused
-    legacy warmstart slot.
-    """
-    evaluator = _get_evaluator(cfg, graph, node)
-
-    if evaluator._graph_wide:
-        thread_out = evaluator.evaluate_graph_wide(outputs, aux)
-        n_batch = outputs.shape[0]
-        return (
-            jnp.broadcast_to(thread_out.reshape(1, -1), (n_batch, thread_out.size)),
-            None,
-        )
-
-    if evaluator._keys() == []:
-        return jnp.zeros((outputs.shape[0], 1)), None
-
+def _solve_batch(evaluator, outputs, aux):
+    """Pad, shard and solve one batch; returns evals, viability and convergence for the real rows."""
     W, pmap_fn = evaluator._build_dispatch_fn(
         evaluator._thread_node_local, in_axes=(0, 0, 0),
     )
@@ -340,9 +372,46 @@ def backward_constraint_evaluator(outputs, aux, cfg, graph, node):
     full_evals  = poison_padded(full_evals,  mask, fill=jnp.nan)
     full_viable = poison_padded(full_viable, mask, fill=False)
     full_conv   = poison_padded(full_conv,   mask, fill=False)
+    return full_evals[:n_real], full_viable[:n_real], full_conv[:n_real]
+
+
+def _solve_finite(evaluator, outputs, aux):
+    """SQP on the rows with finite outputs; failed integrations come back NaN, which the sampler discards."""
+    finite = np.isfinite(np.asarray(outputs)).all(axis=tuple(range(1, np.ndim(outputs))))
+    shape = outputs.shape[:2] + (len(evaluator._keys()),)
+    evals, viable, conv = jnp.full(shape, jnp.nan), jnp.zeros(shape, bool), jnp.zeros(shape, bool)
+
+    if finite.any():
+        e, v, c = _solve_batch(evaluator, outputs[finite], aux[finite])
+        evals, viable, conv = evals.at[finite].set(e), viable.at[finite].set(v), conv.at[finite].set(c)
+    return (evals, viable, conv), finite
+
+
+def backward_constraint_evaluator(outputs, aux, cfg, graph, node):
+    """
+    Top-level backward feasibility evaluator; threads samples across CPU
+    devices via pmap.  Trailing None keeps tuple parity with the unused
+    legacy warmstart slot.
+    """
+    evaluator = _get_evaluator(cfg, graph, node)
+
+    if evaluator._graph_wide:
+        thread_out = evaluator.evaluate_graph_wide(outputs, aux)
+        n_batch = outputs.shape[0]
+        return (
+            jnp.broadcast_to(thread_out.reshape(1, -1), (n_batch, thread_out.size)),
+            None,
+        )
+
+    if evaluator._keys() == []:
+        return jnp.zeros((outputs.shape[0], 1)), None
+
+    (full_evals, full_viable, full_conv), finite = _solve_finite(evaluator, outputs, aux)
     evaluator._record_sqp_outcome(
-        viable_flags=full_viable[:n_real],
-        converged_flags=full_conv[:n_real],
+        viable_flags=full_viable[finite],
+        converged_flags=full_conv[finite],
         node_label=f"backward node={node}",
     )
-    return full_evals[:n_real], None
+    if cfg.solvers.get('discard_unconverged', False):          # non-converged solves become failed points
+        full_evals = jnp.where(full_conv | ~finite[:, None, None], full_evals, jnp.nan)
+    return full_evals, None

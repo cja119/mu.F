@@ -15,6 +15,7 @@ from mu_F.constraints.evaluators.base import (
 )
 from mu_F.constraints.utils import (
     get_successor_inputs,
+    margin_gate,
     mask_surrogate,
     pad_to_multiple,
     batch_mask,
@@ -108,8 +109,8 @@ class CTGEvaluator(BaseEvaluator):
             aggregator='scalar',
         )
 
-        # Feasible region: classifier, or chance constraint under direct-probability.
-        constraint, n_heads = self._feasibility_constraint(
+        # Feasible region: margin gate, classifier, or chance constraint under direct-probability.
+        constraint, n_heads, n_constraints = self._feasibility_constraint(
             succ, ndim, input_indices, aux_indices, int_indices,
         )
         n_params = n_fix + n_int + n_heads
@@ -119,7 +120,7 @@ class CTGEvaluator(BaseEvaluator):
             objective, constraint, bounds,
             n_decision=n_d_cont,
             n_params=n_params,
-            n_constraints=1,
+            n_constraints=n_constraints,
             feasibility_tol=self.feasibility_tol,
             optimality_tol=self.optimality_tol,
             max_iter=self.max_iter,
@@ -147,12 +148,15 @@ class CTGEvaluator(BaseEvaluator):
         self.aux_indices[succ]   = aux_indices
 
     def _feasibility_constraint(self, succ, ndim, input_indices, aux_indices, int_indices):
-        """Feasible-region constraint for the successor's CTG optimisation."""
+        """Feasible-region constraint for the successor's CTG optimisation, as the
+        triple (constraint, n_heads, n_constraints)."""
         direct_prob = (bool(self.cfg.samplers.deus.get('direct_probability', False))
                        and self.cfg.formulation == 'probabilistic')
         if direct_prob:
-            return self._chance_constraint(succ, ndim, input_indices, aux_indices, int_indices)
-        return self._classifier_constraint(succ, ndim, input_indices, aux_indices, int_indices)
+            return (*self._chance_constraint(succ, ndim, input_indices, aux_indices, int_indices), 1)
+        if self.cfg.surrogate.get('margin_regressor', False):
+            return margin_gate(self.graph, succ, ndim, input_indices, aux_indices, int_indices), 0, 1
+        return (*self._classifier_constraint(succ, ndim, input_indices, aux_indices, int_indices), 1)
 
     def _chance_constraint(self, succ, ndim, input_indices, aux_indices, int_indices):
         """Chance constraint `P_feas_succ(x) >= p_target` from the successor's
@@ -241,10 +245,8 @@ def _get_evaluator(cfg, graph, node) -> CTGEvaluator:
 # Public entry point — called by constraints/constructor.py
 # ---------------------------------------------------------------------------
 
-def cost_to_go_evaluator(outputs, aux, cfg, graph, node):
-    """Top-level CTG evaluator with fixed-width pmap sharding."""
-    evaluator = _get_evaluator(cfg, graph, node)
-
+def _solve_batch(evaluator, outputs, aux):
+    """Pad, shard and solve one batch; returns evals, viability and convergence for the real rows."""
     W, pmap_fn = evaluator._build_dispatch_fn(evaluator._thread, in_axes=(0, 0, 0))
     n_real = outputs.shape[0]
 
@@ -262,10 +264,33 @@ def cost_to_go_evaluator(outputs, aux, cfg, graph, node):
     full_evals  = poison_padded(full_evals,  mask, fill=jnp.nan)
     full_viable = poison_padded(full_viable, mask, fill=False)
     full_conv   = poison_padded(full_conv,   mask, fill=False)
+    return full_evals[:n_real], full_viable[:n_real], full_conv[:n_real]
+
+
+def _solve_finite(evaluator, outputs, aux):
+    """SQP on the rows with finite outputs; failed integrations come back NaN and non-viable."""
+    finite = np.isfinite(np.asarray(outputs)).all(axis=tuple(range(1, np.ndim(outputs))))
+    if finite.all():
+        return _solve_batch(evaluator, outputs, aux), finite
+    if not finite.any():
+        shape = outputs.shape[:2] + (len(evaluator._keys()),)
+        return (jnp.full(shape, jnp.nan), jnp.zeros(shape, bool), jnp.zeros(shape, bool)), finite
+
+    e, v, c = _solve_batch(evaluator, outputs[finite], aux[finite])
+    fill = lambda a, value: jnp.full((outputs.shape[0],) + a.shape[1:], value, a.dtype).at[finite].set(a)
+    return (fill(e, jnp.nan), fill(v, False), fill(c, False)), finite
+
+
+def cost_to_go_evaluator(outputs, aux, cfg, graph, node):
+    """Top-level CTG evaluator with fixed-width pmap sharding."""
+    evaluator = _get_evaluator(cfg, graph, node)
+    (full_evals, full_viable, full_conv), finite = _solve_finite(evaluator, outputs, aux)
     evaluator._record_sqp_outcome(
-        viable_flags=full_viable[:n_real],
-        converged_flags=full_conv[:n_real],
+        viable_flags=full_viable[finite],
+        converged_flags=full_conv[finite],
         node_label=f"CTG node={node}",
     )
-    # Caller uses the viable flag to NaN-mask the Bellman input; convergence is diagnostic only.
-    return full_evals[:n_real], full_viable[:n_real]
+    # Caller uses the viable flag to NaN-mask the Bellman input
+    if cfg.solvers.get('discard_unconverged', False):
+        full_viable = full_viable & full_conv
+    return full_evals, full_viable

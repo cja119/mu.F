@@ -78,7 +78,10 @@ class Trainer(TrainerBase):
         """Select the trainer callable for the configured model subclass."""
         if self.model_subclass == 'ANN':
             if self.model_class == 'regression':
-                self.trainer = partial(train_ann, model_type='regressor', model_surrogate=self.model_surrogate, x_scalar_override=self.x_scalar_override)
+                # the margin regressor's soft-min has one read-out per term of the minimum it fits
+                read_outs = self.graph.nodes[self.unit_index]['margin_terms'] if self.model_surrogate == 'margin_surrogate' else 1
+                self.trainer = partial(train_ann, model_type='regressor', model_surrogate=self.model_surrogate,
+                                       x_scalar_override=self.x_scalar_override, read_outs=read_outs)
             elif self.model_class == 'classification':
                 self.trainer = partial(train_ann, model_type='classifier', model_surrogate=self.model_surrogate)
         elif self.model_subclass == 'GP':
